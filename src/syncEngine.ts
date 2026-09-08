@@ -132,12 +132,13 @@ async function processMarkdownFile(
 		};
 
 		const storeMedia = async (mediaFile: TFile): Promise<string> => {
-			if (uploadedMedia.has(mediaFile.name)) return mediaFile.name;
+			const canonical = mediaFile.name.normalize("NFC");
+			if (uploadedMedia.has(canonical)) return canonical;
 			const data = await vault.readBinary(mediaFile);
 			const b64 = arrayBufferToBase64(data);
-			await anki.storeMediaFile(auth, mediaFile.name, b64);
-			uploadedMedia.add(mediaFile.name);
-			return mediaFile.name;
+			const stored = await anki.storeMediaFile(auth, canonical, b64);
+			uploadedMedia.add(stored);
+			return stored;
 		};
 
 		cards = await extractCardsFromFile(content, file, extractOptions, imageCtx, storeMedia);
@@ -444,12 +445,13 @@ export async function runIncrementalFileSync(
 		attachmentsFolderName: settings.attachmentsFolderName,
 	};
 	const storeMedia = async (mediaFile: TFile): Promise<string> => {
-		if (uploadedMedia.has(mediaFile.name)) return mediaFile.name;
+		const canonical = mediaFile.name.normalize("NFC");
+		if (uploadedMedia.has(canonical)) return canonical;
 		const data = await vault.readBinary(mediaFile);
 		const b64 = arrayBufferToBase64(data);
-		await anki.storeMediaFile(auth, mediaFile.name, b64);
-		uploadedMedia.add(mediaFile.name);
-		return mediaFile.name;
+		const stored = await anki.storeMediaFile(auth, canonical, b64);
+		uploadedMedia.add(stored);
+		return stored;
 	};
 
 	const cards = await extractCardsFromFile(content, file, extractOptions, imageCtx, storeMedia);

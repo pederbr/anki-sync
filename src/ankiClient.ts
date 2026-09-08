@@ -343,12 +343,21 @@ export async function appendBasic(
 	}
 }
 
+/**
+ * Stores a media file and returns the filename Anki actually saved it under.
+ * The name is NFC-normalized first: macOS hands filenames to Obsidian in NFD form,
+ * but Anki normalizes media filenames to NFC when syncing to AnkiWeb, so an NFD
+ * `<img src>` in a note would break on AnkiWeb / AnkiMobile.
+ */
 export async function storeMediaFile(
 	auth: AnkiConnectAuth,
 	filename: string,
 	dataBase64: string
-): Promise<void> {
-	await invokeAuth(auth, "storeMediaFile", { filename, data: dataBase64 });
+): Promise<string> {
+	return invokeAuth<string>(auth, "storeMediaFile", {
+		filename: filename.normalize("NFC"),
+		data: dataBase64,
+	});
 }
 
 export async function deleteNotesByIds(auth: AnkiConnectAuth, noteIds: number[]): Promise<void> {
