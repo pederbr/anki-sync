@@ -195,11 +195,13 @@ export class OcclusionUi {
 			const text = editor.getValue();
 			const range = locate(text);
 			if (!range) return false;
-			editor.replaceRange(
-				replacement(text, range),
-				editor.offsetToPos(range.from),
-				editor.offsetToPos(range.to)
-			);
+			const cursorOffset = editor.posToOffset(editor.getCursor());
+			const cursorWasInside = cursorOffset >= range.from && cursorOffset <= range.to;
+			const rep = replacement(text, range);
+			editor.replaceRange(rep, editor.offsetToPos(range.from), editor.offsetToPos(range.to));
+			// Live preview shows a code block's source while the cursor is in it, so a cursor that was
+			// on the replaced text (e.g. the image embed) is moved below the new block.
+			if (cursorWasInside) OcclusionUi.moveCursorBelow(editor, range.from + rep.replace(/\n+$/, "").length);
 			return true;
 		}
 
@@ -211,6 +213,15 @@ export class OcclusionUi {
 			return text.slice(0, range.from) + replacement(text, range) + text.slice(range.to);
 		});
 		return found;
+	}
+
+	/** Put the cursor at the start of the line after `offset`, adding an empty line at the end if needed. */
+	private static moveCursorBelow(editor: Editor, offset: number): void {
+		const line = editor.offsetToPos(offset).line;
+		if (line >= editor.lastLine()) {
+			editor.replaceRange("\n", { line, ch: editor.getLine(line).length });
+		}
+		editor.setCursor({ line: line + 1, ch: 0 });
 	}
 
 	/** A fenced block must sit on its own lines. */
@@ -286,6 +297,7 @@ export class OcclusionUi {
 					to: offset,
 				});
 				editor.replaceRange(block, cursor);
+				OcclusionUi.moveCursorBelow(editor, offset + block.replace(/\n+$/, "").length);
 			},
 		});
 	}
@@ -374,6 +386,12 @@ export class OcclusionUi {
 			this.renderError(el, `Image not found: ${block.image}`, "Check the file name on the image line.");
 			return;
 		}
+
+		// In live preview a click on a rendered code block puts the cursor inside it, which swaps the
+		// image for its YAML source. Keep clicks on the image to ourselves; the "</>" button still
+		// opens the source on purpose.
+		el.addEventListener("mousedown", (e) => e.stopPropagation());
+		el.addEventListener("click", (e) => e.stopPropagation());
 
 		const figure = el.createDiv({ cls: "aio-figure" });
 		const img = figure.createEl("img", { cls: "aio-img", attr: { alt: block.header || image.name } });
