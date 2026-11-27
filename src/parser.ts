@@ -1,5 +1,6 @@
 import { TFile, type MetadataCache, type TAbstractFile, type Vault } from "obsidian";
 import MarkdownIt from "markdown-it";
+import { stripOcclusionBlocks } from "./imageOcclusionParser";
 
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"]);
 const LATEX_PLACEHOLDER_PREFIX = "§§LATEX";
@@ -345,7 +346,8 @@ export async function extractCardsFromFile(
 	imageCtx: ImageResolveContext,
 	storeMedia: StoreMediaFn
 ): Promise<Card[]> {
-	const lines = content.split(/\r?\n/);
+	// Occlusion blocks become their own Image Occlusion notes; never put their YAML on a Basic card.
+	const lines = stripOcclusionBlocks(content).split(/\r?\n/);
 	const prefix = "#".repeat(options.sectionHeadingLevel) + " ";
 	let titleH1: string | null = null;
 	let hasSectionHeading = false;
@@ -411,6 +413,8 @@ export async function extractCardsFromFile(
 		backLines.push(line);
 	}
 	const backRaw = backLines.join("\n").trim();
+	// A note that is only an occlusion block (plus maybe a title) should not also make an empty Basic card.
+	if (backRaw === "" && stripOcclusionBlocks(content) !== content) return [];
 	return [
 		{
 			front: await processFrontText(frontRaw, imageCtx, storeMedia),

@@ -3,7 +3,15 @@ import type { PluginSettings, SyncState } from "./settings";
 import { parseExcludedFolders, parseGlobalTags } from "./settings";
 import * as anki from "./ankiClient";
 import { indexImageFiles, isMarkdownFileInSyncScope, listMarkdownFiles } from "./vaultScanner";
-import { extractCardsFromFile, type Card, type ImageResolveContext } from "./parser";
+import { extractCardsFromFile, resolveImagePath, type Card, type ImageResolveContext } from "./parser";
+import {
+	buildOcclusionBackExtra,
+	buildOcclusionFieldValue,
+	extractOcclusionBlocksFromContent,
+	newOcclusionBlockId,
+	serializeOcclusionBlock,
+	type OcclusionBlock,
+} from "./imageOcclusionParser";
 import { SyncDebugLogger, truncateOneLine } from "./syncDebugLog";
 import { ankiDeckNameForMarkdownFile, ankiDeckRootForManagedNotes } from "./deckPath";
 
@@ -51,10 +59,183 @@ function cardStateKey(deckName: string, front: string): string {
 	return `${deckName}\u241f${front}`;
 }
 
+function occlusionStateKey(deckName: string, blockId: string): string {
+	return cardStateKey(deckName, `anki-io:${blockId}`);
+}
+
 interface MutableCardState {
 	nextCardHashes: Record<string, string>;
 	nextCardNoteIds: Record<string, number>;
 	keptIds: Set<number>;
+	nextSuspendedOrds: Record<string, number[]>;
+}
+
+type StoreMedia = (file: TFile) => Promise<string>;
+
+/** Uploads a vault file to Anki media once per sync run; returns the name Anki stored it under. */
+function makeStoreMedia(vault: Vault, auth: anki.AnkiConnectAuth, uploadedMedia: Map<string, string>): StoreMedia {
+	return async (mediaFile: TFile): Promise<string> => {
+		const canonical = mediaFile.name.normalize("NFC");
+		const known = uploadedMedia.get(canonical);
+		if (known != null) return known;
+		const data = await vault.readBinary(mediaFile);
+		const stored = await anki.storeMediaFile(auth, canonical, arrayBufferToBase64(data));
+		uploadedMedia.set(canonical, stored);
+		return stored;
+	};
+}
+
+function escapeHtmlAttr(s: string): string {
+	return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+}
+
+/**
+ * Parse the occlusion blocks in a file and give every block a stable id.
+ * Blocks without an id (or with an id already used elsewhere in this run, e.g. a copy-pasted
+ * block) get a new one, which is written back into the note. A block whose new id could not be
+ * written (the file changed meanwhile) is left out of this run so it never gets a throwaway note.
+ */
+async function ensureOcclusionBlockIds(
+	vault: Vault,
+	file: TFile,
+	content: string,
+	seenIds: Set<string>,
+	log: (level: LogLevel, message: string) => void
+): Promise<OcclusionBlock[]> {
+	const blocks = extractOcclusionBlocksFromContent(content, file.path);
+	const pending: { block: OcclusionBlock; from: string; to: string }[] = [];
+	for (const block of blocks) {
+		if (block.id && !seenIds.has(block.id)) {
+			seenIds.add(block.id);
+			continue;
+		}
+		const id = newOcclusionBlockId();
+		const to = "```anki-occlusion\n" + serializeOcclusionBlock({ ...block, id }) + "\n```";
+		pending.push({ block, from: block.fullMatch, to });
+		block.id = id;
+		seenIds.add(id);
+	}
+	if (pending.length === 0) return blocks;
+
+	const written = new Set<OcclusionBlock>();
+	await vault.process(file, (data) => {
+		let out = data;
+		for (const p of pending) {
+			if (out.includes(p.from)) {
+				out = out.replace(p.from, () => p.to);
+				written.add(p.block);
+			}
+		}
+		return out;
+	});
+	const failed = pending.filter((p) => !written.has(p.block));
+	if (written.size > 0) log("info", `${file.path}: added an id to ${written.size} occlusion block(s).`);
+	if (failed.length > 0) {
+		log("warn", `${file.path}: could not save an id for ${failed.length} occlusion block(s); they sync next time.`);
+	}
+	return blocks.filter((b) => !failed.some((p) => p.block === b));
+}
+
+/** State keys for blocks that produce a note (blocks with at least one mask). */
+function occlusionKeysFor(deckName: string, blocks: OcclusionBlock[]): string[] {
+	return blocks.filter((b) => b.masks.length > 0).map((b) => occlusionStateKey(deckName, b.id));
+}
+
+/** Sync every occlusion block of one file as a note of Anki's built-in Image Occlusion type. */
+async function processOcclusionBlocks(
+	file: TFile,
+	blocks: OcclusionBlock[],
+	deckName: string,
+	tags: string[],
+	settings: PluginSettings,
+	app: App,
+	imageIndex: Map<string, TFile>,
+	storeMedia: StoreMedia,
+	previousState: SyncState,
+	mutable: MutableCardState,
+	auth: anki.AnkiConnectAuth,
+	modelChecked: { value: boolean },
+	debugLog: SyncDebugLogger | null,
+	log: (level: LogLevel, message: string) => void
+): Promise<{ fileKeys: string[]; total: number; synced: number; skipped: number; failed: number }> {
+	const result = { fileKeys: [] as string[], total: 0, synced: 0, skipped: 0, failed: 0 };
+	const modelName = settings.imageOcclusionModel.trim() || "Image Occlusion";
+	const imageCtx: ImageResolveContext = {
+		vault: app.vault,
+		metadataCache: app.metadataCache,
+		sourcePath: file.path,
+		imageIndex,
+		attachmentsFolderName: settings.attachmentsFolderName,
+	};
+	const prevSuspended = previousState.occlusionSuspendedOrds ?? {};
+
+	for (const block of blocks) {
+		if (block.masks.length === 0) continue;
+		const key = occlusionStateKey(deckName, block.id);
+		const prevId = previousState.cardNoteIds[key];
+		result.fileKeys.push(key);
+		result.total++;
+
+		/** On failure keep the existing note (no hash, so the next run retries). */
+		const keepPrevious = () => {
+			if (typeof prevId === "number" && prevId > 0) {
+				mutable.keptIds.add(prevId);
+				mutable.nextCardNoteIds[key] = prevId;
+				const ords = prevSuspended[key];
+				if (ords) mutable.nextSuspendedOrds[key] = ords;
+				else delete mutable.nextSuspendedOrds[key];
+			}
+		};
+
+		try {
+			const imgFile = resolveImagePath(block.image, imageCtx);
+			if (!imgFile) throw new Error(`image not found: "${block.image}"`);
+			const imageName = await storeMedia(imgFile);
+			const fields: anki.ImageOcclusionFields = {
+				Occlusion: buildOcclusionFieldValue(block.masks, block.mode),
+				Image: `<img src="${escapeHtmlAttr(imageName)}">`,
+				Header: block.header,
+				"Back Extra": buildOcclusionBackExtra(block.masks),
+			};
+			const hash = hashText(`${modelName}\n${deckName}\n${block.id}\n${JSON.stringify(fields)}\n${tags.join(" ")}`);
+
+			if (previousState.cardHashes[key] === hash && typeof prevId === "number" && prevId > 0) {
+				const alive = await anki.noteIdsStillInAnki(auth, [prevId]);
+				if (alive.has(prevId)) {
+					keepPrevious();
+					mutable.nextCardHashes[key] = hash;
+					result.skipped++;
+					await debugLog?.line(`OCCLUSION ${file.path} id=${block.id} SKIP_UNCHANGED noteId=${prevId}`);
+					continue;
+				}
+			}
+
+			if (!modelChecked.value) {
+				await anki.ensureModelExists(auth, modelName);
+				modelChecked.value = true;
+			}
+			const nid = await anki.upsertImageOcclusionNote(auth, modelName, block.id, deckName, fields, tags);
+			const activeOrds = new Set(block.masks.map((m) => m.id - 1));
+			const suspended = await anki.reconcileOcclusionCards(auth, nid, deckName, activeOrds, prevSuspended[key] ?? []);
+
+			mutable.keptIds.add(nid);
+			mutable.nextCardHashes[key] = hash;
+			mutable.nextCardNoteIds[key] = nid;
+			if (suspended.length > 0) mutable.nextSuspendedOrds[key] = suspended;
+			else delete mutable.nextSuspendedOrds[key];
+			result.synced++;
+			await debugLog?.line(
+				`OCCLUSION ${file.path} id=${block.id} OK noteId=${nid} masks=${block.masks.length} suspended=${suspended.join(",")}`
+			);
+		} catch (e: unknown) {
+			const msg = e instanceof Error ? e.message : String(e);
+			keepPrevious();
+			result.failed++;
+			log("error", `${file.path}: occlusion block ${block.id}: ${msg}`);
+			await debugLog?.line(`OCCLUSION ${file.path} id=${block.id} ERROR :: ${msg}`);
+		}
+	}
+	return result;
 }
 
 async function removeCardKeysFromAnkiAndState(
@@ -72,6 +253,7 @@ async function removeCardKeysFromAnkiAndState(
 	for (const k of keys) {
 		delete state.cardHashes[k];
 		delete state.cardNoteIds[k];
+		if (state.occlusionSuspendedOrds) delete state.occlusionSuspendedOrds[k];
 	}
 }
 
@@ -86,10 +268,12 @@ async function processMarkdownFile(
 	config: anki.AnkiClientConfig,
 	globalTagsList: string[],
 	imageIndex: Map<string, TFile>,
-	uploadedMedia: Set<string>,
+	storeMedia: StoreMedia,
+	occlusionIds: Set<string>,
+	modelChecked: { value: boolean },
 	debugLog: SyncDebugLogger | null,
 	onLog: (level: LogLevel, message: string) => void,
-	options?: { preReadContent?: string; preExtractedCards?: Card[] }
+	options?: { preReadContent?: string; preExtractedCards?: Card[]; occlusionBlocks?: OcclusionBlock[] }
 ): Promise<{
 	fileKeys: string[];
 	totalCards: number;
@@ -105,13 +289,13 @@ async function processMarkdownFile(
 	log("info", `File: ${file.path} → Deck: ${deckName}`);
 
 	let cards: Card[];
+	let content: string | null = options?.preReadContent ?? null;
 
 	if (options?.preExtractedCards) {
 		cards = options.preExtractedCards;
 	} else {
-		let content: string;
 		try {
-			content = options?.preReadContent ?? (await vault.read(file));
+			content ??= await vault.read(file);
 		} catch (e: unknown) {
 			const message = e instanceof Error ? e.message : String(e);
 			log("error", `Could not read ${file.path}: ${message}`);
@@ -129,16 +313,6 @@ async function processMarkdownFile(
 			sourcePath: file.path,
 			imageIndex,
 			attachmentsFolderName: settings.attachmentsFolderName,
-		};
-
-		const storeMedia = async (mediaFile: TFile): Promise<string> => {
-			const canonical = mediaFile.name.normalize("NFC");
-			if (uploadedMedia.has(canonical)) return canonical;
-			const data = await vault.readBinary(mediaFile);
-			const b64 = arrayBufferToBase64(data);
-			const stored = await anki.storeMediaFile(auth, canonical, b64);
-			uploadedMedia.add(stored);
-			return stored;
 		};
 
 		cards = await extractCardsFromFile(content, file, extractOptions, imageCtx, storeMedia);
@@ -235,6 +409,22 @@ async function processMarkdownFile(
 		}
 	}
 
+	let occlusionBlocks = options?.occlusionBlocks;
+	if (occlusionBlocks == null && content != null) {
+		occlusionBlocks = await ensureOcclusionBlockIds(vault, file, content, occlusionIds, log);
+	}
+	if (occlusionBlocks && occlusionBlocks.length > 0) {
+		const occ = await processOcclusionBlocks(
+			file, occlusionBlocks, deckName, tags, settings, app, imageIndex, storeMedia,
+			previousState, mutable, auth, modelChecked, debugLog, log
+		);
+		fileKeys.push(...occ.fileKeys);
+		totalCards += occ.total;
+		syncedCards += occ.synced;
+		skippedCards += occ.skipped;
+		failedCards += occ.failed;
+	}
+
 	return { fileKeys, totalCards, syncedCards, skippedCards, failedCards };
 }
 
@@ -293,8 +483,11 @@ export async function runFullSync(
 	let skippedCards = 0;
 	let failedCards = 0;
 
-	const uploadedMedia = new Set<string>();
-	const mutable: MutableCardState = { nextCardHashes, nextCardNoteIds, keptIds };
+	const nextSuspendedOrds: Record<string, number[]> = {};
+	const mutable: MutableCardState = { nextCardHashes, nextCardNoteIds, keptIds, nextSuspendedOrds };
+	const storeMedia = makeStoreMedia(vault, auth, new Map());
+	const occlusionIds = new Set<string>();
+	const modelChecked = { value: false };
 
 	for (let fileIndex = 0; fileIndex < mdFiles.length; fileIndex++) {
 		const file = mdFiles[fileIndex]!;
@@ -309,7 +502,9 @@ export async function runFullSync(
 			config,
 			globalTagsList,
 			imageIndex,
-			uploadedMedia,
+			storeMedia,
+			occlusionIds,
+			modelChecked,
 			debugLog,
 			(level, message) => log(level, message)
 		);
@@ -346,7 +541,12 @@ export async function runFullSync(
 		syncedCards,
 		skippedCards,
 		failedCards,
-		nextState: { cardHashes: nextCardHashes, cardNoteIds: nextCardNoteIds, fileCardKeys: nextFileCardKeys },
+		nextState: {
+			cardHashes: nextCardHashes,
+			cardNoteIds: nextCardNoteIds,
+			fileCardKeys: nextFileCardKeys,
+			occlusionSuspendedOrds: nextSuspendedOrds,
+		},
 	};
 }
 
@@ -406,16 +606,18 @@ export async function runIncrementalFileSync(
 	};
 
 	const imageIndex = indexImageFiles(vault, settings.vaultRootSubpath, excludedFolders);
-	const uploadedMedia = new Set<string>();
+	const storeMedia = makeStoreMedia(vault, auth, new Map());
 
 	const nextCardHashes = { ...previousState.cardHashes };
 	const nextCardNoteIds = { ...previousState.cardNoteIds };
 	const nextFileCardKeys = { ...previousState.fileCardKeys };
+	const nextSuspendedOrds = { ...(previousState.occlusionSuspendedOrds ?? {}) };
 
 	const workingState: SyncState = {
 		cardHashes: nextCardHashes,
 		cardNoteIds: nextCardNoteIds,
 		fileCardKeys: nextFileCardKeys,
+		occlusionSuspendedOrds: nextSuspendedOrds,
 	};
 
 	let content: string;
@@ -444,20 +646,13 @@ export async function runIncrementalFileSync(
 		imageIndex,
 		attachmentsFolderName: settings.attachmentsFolderName,
 	};
-	const storeMedia = async (mediaFile: TFile): Promise<string> => {
-		const canonical = mediaFile.name.normalize("NFC");
-		if (uploadedMedia.has(canonical)) return canonical;
-		const data = await vault.readBinary(mediaFile);
-		const b64 = arrayBufferToBase64(data);
-		const stored = await anki.storeMediaFile(auth, canonical, b64);
-		uploadedMedia.add(stored);
-		return stored;
-	};
 
 	const cards = await extractCardsFromFile(content, file, extractOptions, imageCtx, storeMedia);
+	const occlusionBlocks = await ensureOcclusionBlockIds(vault, file, content, new Set(), log);
 
 	const deckName = ankiDeckNameForMarkdownFile(vault, file, settings.defaultBasicDeckPrefix);
 	const newKeySet = new Set(cards.map((c) => cardStateKey(deckName, c.front)));
+	for (const k of occlusionKeysFor(deckName, occlusionBlocks)) newKeySet.add(k);
 
 	const oldKeys = previousState.fileCardKeys[file.path] ?? [];
 	const removedKeys = oldKeys.filter((k) => !newKeySet.has(k));
@@ -469,6 +664,7 @@ export async function runIncrementalFileSync(
 		nextCardHashes,
 		nextCardNoteIds,
 		keptIds: new Set(),
+		nextSuspendedOrds,
 	};
 
 	const perFile = await processMarkdownFile(
@@ -482,10 +678,12 @@ export async function runIncrementalFileSync(
 		config,
 		globalTagsList,
 		imageIndex,
-		uploadedMedia,
+		storeMedia,
+		new Set(),
+		{ value: false },
 		debugLog,
 		(level, message) => log(level, message),
-		{ preExtractedCards: cards }
+		{ preExtractedCards: cards, preReadContent: content, occlusionBlocks }
 	);
 
 	nextFileCardKeys[file.path] = perFile.fileKeys;
@@ -506,6 +704,7 @@ export async function runIncrementalFileSync(
 			cardHashes: nextCardHashes,
 			cardNoteIds: nextCardNoteIds,
 			fileCardKeys: nextFileCardKeys,
+			occlusionSuspendedOrds: nextSuspendedOrds,
 		},
 	};
 }
@@ -560,10 +759,12 @@ export async function runCleanupDeletedMarkdownPath(
 
 	const nextCardHashes = { ...previousState.cardHashes };
 	const nextCardNoteIds = { ...previousState.cardNoteIds };
+	const nextSuspendedOrds = { ...(previousState.occlusionSuspendedOrds ?? {}) };
 	const workingState: SyncState = {
 		cardHashes: nextCardHashes,
 		cardNoteIds: nextCardNoteIds,
 		fileCardKeys: nextFileCardKeys,
+		occlusionSuspendedOrds: nextSuspendedOrds,
 	};
 
 	await removeCardKeysFromAnkiAndState(auth, keys, workingState);
@@ -580,6 +781,7 @@ export async function runCleanupDeletedMarkdownPath(
 			cardHashes: nextCardHashes,
 			cardNoteIds: nextCardNoteIds,
 			fileCardKeys: nextFileCardKeys,
+			occlusionSuspendedOrds: nextSuspendedOrds,
 		},
 	};
 }

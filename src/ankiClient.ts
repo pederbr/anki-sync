@@ -380,3 +380,103 @@ export async function deleteRemovedNotes(
 	await deleteNotesByIds(auth, toDelete);
 	return toDelete.length;
 }
+
+// ── Anki's built-in Image Occlusion note type ────────────────────────────────
+
+/** Tag that identifies the Anki note created from one `anki-occlusion` block. */
+export function imageOcclusionTag(blockId: string): string {
+	return `anki-io-${blockId}`;
+}
+
+export interface ImageOcclusionFields {
+	Occlusion: string;
+	Image: string;
+	Header: string;
+	"Back Extra": string;
+}
+
+/** Throws a readable error if the note type is missing (Anki older than 23.10, or renamed). */
+export async function ensureModelExists(auth: AnkiConnectAuth, modelName: string): Promise<void> {
+	const models = await invokeAuth<string[]>(auth, "modelNames", {});
+	if (!models.includes(modelName)) {
+		throw new Error(
+			`Anki has no note type named "${modelName}". Image occlusion needs Anki 23.10 or newer; ` +
+				`check "Image occlusion model name" in the plugin settings.`
+		);
+	}
+}
+
+/**
+ * Create or update the Image Occlusion note for one block, found by its block-id tag.
+ * Returns the note id.
+ */
+export async function upsertImageOcclusionNote(
+	auth: AnkiConnectAuth,
+	modelName: string,
+	blockId: string,
+	deckName: string,
+	fields: ImageOcclusionFields,
+	tags: string[]
+): Promise<number> {
+	await ensureDeck(auth, deckName);
+	const idTag = imageOcclusionTag(blockId);
+	const allTags = [...new Set([...tags, idTag])];
+	const existing = await invokeAuth<number[]>(auth, "findNotes", { query: `tag:"${idTag}"` });
+	const existingId = existing[0];
+	if (typeof existingId === "number") {
+		await updateNoteFields(auth, existingId, { ...fields });
+		await addTagsToNotes(auth, [existingId], allTags.join(" "));
+		return existingId;
+	}
+	return addNote(auth, deckName, modelName, { ...fields }, allTags);
+}
+
+interface CardInfoLite {
+	cardId: number;
+	ord: number;
+	deckName: string;
+	queue: number;
+}
+
+/**
+ * Keep an occlusion note's cards in line with the block:
+ * - moves cards to `deckName` if the note's deck changed,
+ * - suspends cards whose mask was removed (Anki keeps them as empty cards),
+ * - unsuspends cards in `previouslySuspendedOrds` whose mask is back.
+ *
+ * `activeOrds` are 0-based card ordinals (mask id − 1).
+ * Returns the ordinals this plugin now holds suspended.
+ */
+export async function reconcileOcclusionCards(
+	auth: AnkiConnectAuth,
+	noteId: number,
+	deckName: string,
+	activeOrds: Set<number>,
+	previouslySuspendedOrds: number[]
+): Promise<number[]> {
+	const cardIds = await invokeAuth<number[]>(auth, "findCards", { query: `nid:${noteId}` });
+	if (cardIds.length === 0) return [];
+	const infos = await invokeAuth<CardInfoLite[]>(auth, "cardsInfo", { cards: cardIds });
+
+	const wrongDeck = infos.filter((c) => c.deckName !== deckName).map((c) => c.cardId);
+	if (wrongDeck.length > 0) {
+		await invokeAuth(auth, "changeDeck", { cards: wrongDeck, deck: deckName });
+	}
+
+	const SUSPENDED_QUEUE = -1;
+	const prev = new Set(previouslySuspendedOrds);
+	const toSuspend: number[] = [];
+	const toUnsuspend: number[] = [];
+	const nowSuspended: number[] = [];
+	for (const c of infos) {
+		if (!activeOrds.has(c.ord)) {
+			nowSuspended.push(c.ord);
+			if (c.queue !== SUSPENDED_QUEUE) toSuspend.push(c.cardId);
+		} else if (prev.has(c.ord) && c.queue === SUSPENDED_QUEUE) {
+			toUnsuspend.push(c.cardId);
+		}
+	}
+	if (toSuspend.length > 0) await invokeAuth(auth, "suspend", { cards: toSuspend });
+	if (toUnsuspend.length > 0) await invokeAuth(auth, "unsuspend", { cards: toUnsuspend });
+	return nowSuspended.sort((a, b) => a - b);
+}

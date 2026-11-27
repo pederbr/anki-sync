@@ -1,4 +1,4 @@
-import { Plugin, TAbstractFile, TFile } from "obsidian";
+import { MarkdownPostProcessorContext, Notice, Plugin, TAbstractFile, TFile } from "obsidian";
 import {
 	DEFAULT_SETTINGS,
 	type PluginSettings,
@@ -15,6 +15,17 @@ import {
 	type SyncProgress,
 	type SyncResult,
 } from "./syncEngine";
+import {
+	newOcclusionBlockTemplate,
+	parseOcclusionSource,
+	serializeOcclusionBlock,
+	type OcclusionMask,
+	type OcclusionMode,
+} from "./imageOcclusionParser";
+import { ImageOcclusionModal } from "./imageOcclusionEditor";
+import { resolveImagePath } from "./parser";
+import { indexImageFiles } from "./vaultScanner";
+import { parseExcludedFolders } from "./settings";
 
 export type LogLevel = "info" | "warn" | "error";
 
@@ -61,8 +72,41 @@ export default class AnkiSyncPlugin extends Plugin {
 			name: "Open sync view",
 			callback: () => this.openSyncModal(),
 		});
+		this.addCommand({
+			id: "insert-image-occlusion",
+			name: "Insert image occlusion block",
+			editorCallback: (editor) => {
+				editor.replaceSelection(newOcclusionBlockTemplate());
+			},
+		});
 		this.addSettingTab(new AnkiSyncSettingTab(this.app, this));
 		this.setupStatusWidget();
+		this.registerMarkdownCodeBlockProcessor(
+			"anki-occlusion",
+			(source, el, ctx) => void this.renderOcclusionBlock(source, el, ctx)
+		);
+
+		// Right-click on an image embed → "Make into occlusion card"
+		this.registerEvent(
+			this.app.workspace.on("editor-menu", (menu, editor) => {
+				const cursor = editor.getCursor();
+				const line   = editor.getLine(cursor.line);
+				const m =
+					line.match(/!\[\[([^\]|]+\.(png|jpg|jpeg|gif|webp|svg))(?:\|[^\]]*)?\]\]/i) ??
+					line.match(/!\[[^\]]*\]\(([^)]+\.(png|jpg|jpeg|gif|webp|svg))\)/i);
+				if (!m) return;
+				const imgRef = m[1]!;
+				menu.addItem((item) => {
+					item
+						.setTitle("Make into occlusion card")
+						.setIcon("layers")
+						.onClick(() => {
+							const blockTemplate = "\n" + newOcclusionBlockTemplate(imgRef);
+							editor.replaceRange(blockTemplate, { line: cursor.line, ch: line.length });
+						});
+				});
+			})
+		);
 
 		this.registerEvent(
 			this.app.vault.on("modify", (file) => this.onVaultFileChanged(file, "file modified"))
@@ -76,6 +120,127 @@ export default class AnkiSyncPlugin extends Plugin {
 		this.registerEvent(
 			this.app.vault.on("rename", (file, oldPath) => this.onVaultFileRenamed(file, oldPath))
 		);
+	}
+
+	// ── image occlusion code block processor ─────────────────────────────────
+
+	private async renderOcclusionBlock(
+		source: string,
+		el: HTMLElement,
+		ctx: MarkdownPostProcessorContext
+	): Promise<void> {
+		el.addClass("anki-occlusion-block");
+
+		const block = parseOcclusionSource(source, ctx.sourcePath);
+		if (!block) {
+			el.createEl("p", { text: "Anki occlusion: missing required 'image' key.", cls: "anki-occlusion-error" });
+			return;
+		}
+
+		const excludedFolders = parseExcludedFolders(this.settings.excludedFolderNames);
+		const imageIndex      = indexImageFiles(this.app.vault, this.settings.vaultRootSubpath, excludedFolders);
+		const imageFile       = resolveImagePath(block.image, {
+			vault:                this.app.vault,
+			metadataCache:        this.app.metadataCache,
+			sourcePath:           ctx.sourcePath,
+			imageIndex,
+			attachmentsFolderName: this.settings.attachmentsFolderName,
+		});
+
+		if (!imageFile) {
+			el.createEl("p", {
+				text: `Anki occlusion: image not found: "${block.image}"`,
+				cls: "anki-occlusion-error",
+			});
+			return;
+		}
+
+		// ── render preview ────────────────────────────────────────────────────
+		let imageData: ArrayBuffer;
+		try {
+			imageData = await this.app.vault.readBinary(imageFile);
+		} catch {
+			el.createEl("p", { text: "Anki occlusion: could not read image file.", cls: "anki-occlusion-error" });
+			return;
+		}
+
+		const wrap = el.createDiv({ cls: "anki-occlusion-preview-wrap" });
+
+		// Build a preview: image with SVG mask overlays using relative % coords
+		const blob       = new Blob([imageData]);
+		const objectUrl  = URL.createObjectURL(blob);
+		const container  = wrap.createDiv({ cls: "anki-occlusion-preview-container" });
+		const imgEl      = container.createEl("img", { cls: "anki-occlusion-preview-img" });
+		imgEl.src = objectUrl;
+		imgEl.onload = () => URL.revokeObjectURL(objectUrl);
+
+		if (block.masks.length > 0) {
+			const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+			svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+			svg.classList.add("anki-occlusion-preview-svg");
+			for (const m of block.masks) {
+				const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+				rect.setAttribute("x",      `${(m.x * 100).toFixed(2)}%`);
+				rect.setAttribute("y",      `${(m.y * 100).toFixed(2)}%`);
+				rect.setAttribute("width",  `${(m.width  * 100).toFixed(2)}%`);
+				rect.setAttribute("height", `${(m.height * 100).toFixed(2)}%`);
+				rect.setAttribute("fill",   "#505050");
+				rect.setAttribute("stroke", "#333");
+				rect.setAttribute("stroke-width", "1");
+				svg.appendChild(rect);
+			}
+			container.appendChild(svg);
+		}
+
+		// Info line
+		const maskCount = block.masks.length;
+		wrap.createEl("p", {
+			text: `${maskCount === 0 ? "No masks yet" : `${maskCount} mask${maskCount !== 1 ? "s" : ""}`}${block.header ? ` — ${block.header}` : ""}`,
+			cls: "anki-occlusion-preview-info",
+		});
+
+		// Edit button
+		const editBtn = wrap.createEl("button", { text: "Edit occlusions", cls: "anki-occlusion-edit-btn" });
+		editBtn.addEventListener("click", () => {
+			// Capture the raw source text at click time for exact string matching on save
+			const capturedSource = source;
+			new ImageOcclusionModal(
+				this.app,
+				imageData,
+				imageFile.name,
+				block.masks,
+				block.header,
+				block.mode,
+				(newHeader: string, newMasks: OcclusionMask[], newMode: OcclusionMode) => {
+					const newSource = serializeOcclusionBlock({
+						id: block.id,
+						mode: newMode,
+						image: block.image,
+						header: newHeader,
+						masks: newMasks,
+					});
+					const srcFile   = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
+					if (!(srcFile instanceof TFile)) {
+						new Notice("Anki occlusion: cannot find source file to save.");
+						return;
+					}
+					this.app.vault.process(srcFile, (content) => {
+						const oldFence = "```anki-occlusion\n" + capturedSource + "\n```";
+						const newFence = "```anki-occlusion\n" + newSource + "\n```";
+						// Function replacers: a `$` in a label must not be read as a replacement pattern.
+						if (content.includes(oldFence)) return content.replace(oldFence, () => newFence);
+						// CRLF fallback
+						const oldFenceCR = oldFence.replace(/\n/g, "\r\n");
+						if (content.includes(oldFenceCR))
+							return content.replace(oldFenceCR, () => newFence.replace(/\n/g, "\r\n"));
+						new Notice("Anki occlusion: could not locate block — please edit manually.");
+						return content;
+					}).catch((e: unknown) => {
+						new Notice(`Anki occlusion: save failed — ${e instanceof Error ? e.message : String(e)}`);
+					});
+				}
+			).open();
+		});
 	}
 
 	onunload() {

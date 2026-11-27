@@ -5,6 +5,8 @@ export interface SyncState {
 	cardNoteIds: Record<string, number>;
 	/** Vault path → card state keys last synced from that file (for incremental sync / removals). */
 	fileCardKeys: Record<string, string[]>;
+	/** Image occlusion state key → card ordinals this plugin suspended because their mask was removed. */
+	occlusionSuspendedOrds?: Record<string, number[]>;
 }
 
 export interface PluginSettings {
@@ -12,6 +14,8 @@ export interface PluginSettings {
 	/** Same as AnkiConnect add-on config `apiKey` when that feature is enabled (sent as top-level `key` in JSON). */
 	ankiConnectApiKey: string;
 	basicModel: string;
+	/** Anki's built-in image occlusion note type (Anki 23.10+). */
+	imageOcclusionModel: string;
 	defaultBasicDeckPrefix: string;
 	cardUpdateMode: CardUpdateMode;
 	/** When false, vault file events do not queue sync; ribbon/commands still sync. */
@@ -36,6 +40,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	ankiConnectUrl: "http://127.0.0.1:8765",
 	ankiConnectApiKey: "",
 	basicModel: "Basic",
+	imageOcclusionModel: "Image Occlusion",
 	/** Leading Anki deck segment; empty uses vault folder name. Full deck = this::folders::noteTitle. */
 	defaultBasicDeckPrefix: "",
 	cardUpdateMode: "replace",
@@ -55,6 +60,7 @@ export const EMPTY_SYNC_STATE: SyncState = {
 	cardHashes: {},
 	cardNoteIds: {},
 	fileCardKeys: {},
+	occlusionSuspendedOrds: {},
 };
 
 export function normalizeSyncState(raw: unknown): SyncState {
@@ -85,7 +91,17 @@ export function normalizeSyncState(raw: unknown): SyncState {
 		}
 	}
 
-	return { cardHashes, cardNoteIds, fileCardKeys };
+	const occlusionSuspendedOrds: Record<string, number[]> = {};
+	if (src.occlusionSuspendedOrds != null && typeof src.occlusionSuspendedOrds === "object") {
+		for (const [key, value] of Object.entries(src.occlusionSuspendedOrds)) {
+			if (Array.isArray(value)) {
+				const ords = value.filter((x): x is number => typeof x === "number" && Number.isInteger(x) && x >= 0);
+				if (ords.length > 0) occlusionSuspendedOrds[key] = ords;
+			}
+		}
+	}
+
+	return { cardHashes, cardNoteIds, fileCardKeys, occlusionSuspendedOrds };
 }
 
 export function parseExcludedFolders(value: string): string[] {

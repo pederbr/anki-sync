@@ -75,6 +75,18 @@ export class AnkiSyncSettingTab extends PluginSettingTab {
 				})
 			);
 		new Setting(containerEl)
+			.setName("Image occlusion model name")
+			.setDesc("Anki note type for image occlusion blocks (needs Anki 23.10 or newer)")
+			.addText((text) =>
+				text
+					.setPlaceholder("Built-in default")
+					.setValue(this.plugin.settings.imageOcclusionModel)
+					.onChange(async (value) => {
+						this.plugin.settings.imageOcclusionModel = value;
+						await this.plugin.saveSettings();
+					})
+			);
+		new Setting(containerEl)
 			.setName("Top-level deck name")
 			.setDesc(
 				"First segment of each Anki deck path. Leave empty to use your vault folder name. " +
